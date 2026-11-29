@@ -96,6 +96,7 @@ npm run smoke   # live end-to-end against the real TypeSafe API (needs TYPESAFE_
 
 ## Design & research
 
+- `docs/taskflow-integration.md` — pairing the gate with [pi-taskflow](https://github.com/shikaizhong-design/pi-taskflow): reuse its steps as subtasks and show the resulting batches as stages.
 - `docs/design.md` — full design, reviewed independently by three models (Grok / GPT / Kimi) and an adversarial code reviewer before implementation.
 - Sibling research: no surveyed open-source orchestrator (LangGraph, AutoGen, CrewAI, OpenAI Agents SDK, MetaGPT, claude-flow, …) performs genuine parallelizability judgment; this gate is built to be that missing layer, with Jev as the judgment primitive. Thresholds (`safe`/`veto`) are initial values pending calibration on a labeled task set.
 

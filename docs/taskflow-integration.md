@@ -1,6 +1,6 @@
 # TaskFlow 集成（v0.2.0）
 
-TaskFlow（用户级扩展，`~/.pi/agent/extensions/taskflow.ts`）维护可见任务计划：
+TaskFlow（[pi-taskflow](https://github.com/shikaizhong-design/pi-taskflow)，pi 扩展）维护可见任务计划：
 `taskflow` 工具管理全量步骤列表（title/status/**stage**），widget 实时渲染，
 stage 字段把连续步骤分组显示。
 
