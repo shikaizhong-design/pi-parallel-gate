@@ -13,6 +13,7 @@ export function normalizeGlob(pattern: string): string {
 	}
 	while (p.includes("/./")) p = p.replace("/./", "/");
 	if (p.endsWith("/.")) p = p.slice(0, -2);
+	if (p === ".") p = "";
 	p = p.replace(/\/$/, "");
 	return p.toLowerCase();
 }
@@ -55,15 +56,8 @@ export function globsMayOverlap(a: string, b: string): boolean {
 	const pa = staticPrefix(na);
 	const pb = staticPrefix(nb);
 	if (pa === "" || pb === "") return true; // 一方可能匹配任意路径
-	// 段边界上前缀互为前缀 → 可能相交；否则不相交
-	if (isSegmentPrefix(pa, pb) || isSegmentPrefix(pb, pa)) {
-		// "src/a.ts" 与 "src/b.ts"：静态前缀分别是整串（无通配），互不为前缀 → 不相交
-		// "src/**" 与 "src/utils/**"：前缀 "src/" 互为前缀 → 相交
-		const fullA = na.includes("*") || na.includes("?");
-		const fullB = nb.includes("*") || nb.includes("?");
-		if (!fullA && !fullB) return na === nb; // 两个都是字面路径
-		return true;
-	}
+	// 段边界上前缀互为前缀 → 可能相交（含目录路径与其下子文件）；否则不相交
+	if (isSegmentPrefix(pa, pb) || isSegmentPrefix(pb, pa)) return true;
 	return false;
 }
 

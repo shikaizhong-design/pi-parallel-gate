@@ -18,6 +18,10 @@ test("glob normalization & overlap basics", () => {
 	assert.equal(globsMayOverlap("src/routes/auth.ts", "src/routes/**"), true);
 	assert.equal(globsMayOverlap("/src/a.ts", "src/a.ts"), true);
 	assert.equal(globsMayOverlap("src/../README.md", "README.md"), true); // .. 保守判相交
+	assert.equal(globsMayOverlap("src/auth", "src/auth/login.ts"), true); // 目录写法与子文件冲突
+	assert.equal(globsMayOverlap("src/auth/", "src/auth/login.ts"), true);
+	assert.equal(globsMayOverlap(".", "src/a.ts"), true); // 单独 . 匹配整仓
+	assert.equal(globsMayOverlap("./.", "src/a.ts"), true);
 });
 
 test("findScopeConflicts: 写-写/写-读出边，读-读不出", () => {
@@ -285,17 +289,20 @@ test("runGate: 同层冲突对拆到不同子层，不冲突的保持同层", as
 	assert.equal(v.topology, "pipeline");
 });
 
-test("validateInput: overrides 引用未知或自身 id → 拒绝", () => {
+test("validateInput: overrides 引用未知/自身/重复矛盾 id → 拒绝", () => {
 	const input: GateInput = {
 		...threeWay,
 		overrides: [
 			{ a: "a", b: "missing", allow_parallel: true },
 			{ a: "b", b: "b", allow_parallel: false },
+			{ a: "a", b: "b", allow_parallel: true },
+			{ a: "b", b: "a", allow_parallel: false },
 		],
 	};
 	const errors = validateInput(input);
 	assert.ok(errors.some((e) => e.includes('unknown subtask id "missing"')));
 	assert.ok(errors.some((e) => e.includes('same subtask "b"')));
+	assert.ok(errors.some((e) => e.includes("duplicate override")));
 });
 
 test("runGate: 声明依赖成环时在 Layer 1 之前报错，降级模式也拦截", async () => {
@@ -330,8 +337,37 @@ test("runGate: 累加 Layer 1 与 Layer 3 的 usage", async () => {
 	assert.deepEqual(v.jev.usage, { input_tokens: 140, output_tokens: 17 });
 });
 
-test("runGate: 外部 AbortSignal 取消时抛错，不伪装成降级 verdict", async () => {
-	const ac = new AbortController();
-	ac.abort(new Error("user cancelled"));
-	await assert.rejects(() => runGate(threeWay, { jev: mockJev({}), signal: ac.signal }), /user cancelled/);
+test("runGate: 外部 AbortSignal 取消（含预取消、Layer 1/3 调用中途取消与字符串 reason）→ 均包装为 Error 抛出", async () => {
+	const pre = new AbortController();
+	pre.abort(new Error("user cancelled"));
+	await assert.rejects(() => runGate(threeWay, { jev: mockJev({}), signal: pre.signal }), /user cancelled/);
+
+	const mid1 = new AbortController();
+	const jevMid1: JevFn = async () => {
+		mid1.abort("mid layer1 string reason");
+		throw new Error("ignored");
+	};
+	await assert.rejects(
+		() => runGate(threeWay, { jev: jevMid1, signal: mid1.signal }),
+		(err: unknown) => err instanceof Error && err.message === "mid layer1 string reason",
+	);
+
+	const mid3 = new AbortController();
+	const jevMid3: JevFn = async (_s, q) => {
+		if (Object.keys(q).some((k) => k.startsWith("layer:"))) {
+			mid3.abort("mid layer3 string reason");
+			throw new Error("ignored");
+		}
+		return { probabilities: Object.fromEntries(Object.keys(q).map((k) => [k, 0.95])), usage: {}, latencyMs: 1, batches: 1 };
+	};
+	await assert.rejects(
+		() => runGate(threeWay, { jev: jevMid3, signal: mid3.signal }),
+		(err: unknown) => err instanceof Error && err.message === "mid layer3 string reason",
+	);
+});
+
+test("runGate: 无多人层时 jev.layer_check === skipped", async () => {
+	const v = await runGate(threeWay, { jev: mockJev({ "pair:a:b": 0.1, "pair:a:c": 0.1, "pair:b:c": 0.1 }) });
+	assert.equal(v.topology, "sequential");
+	assert.equal(v.jev.layer_check, "skipped");
 });

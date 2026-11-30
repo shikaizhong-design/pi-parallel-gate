@@ -105,10 +105,14 @@ export function validateInput(input: GateInput): string[] {
 			if (dep === s.id) errors.push(`subtask "${s.id}" depends on itself`);
 		}
 	}
+	const seenOverrides = new Set<string>();
 	for (const o of input.overrides ?? []) {
 		if (!ids.has(o.a)) errors.push(`override references unknown subtask id "${o.a}"`);
 		if (!ids.has(o.b)) errors.push(`override references unknown subtask id "${o.b}"`);
 		if (o.a === o.b) errors.push(`override cannot reference the same subtask "${o.a}" twice`);
+		const key = o.a < o.b ? `${o.a}|${o.b}` : `${o.b}|${o.a}`;
+		if (seenOverrides.has(key)) errors.push(`duplicate override for pair (${o.a}, ${o.b})`);
+		seenOverrides.add(key);
 	}
 	return errors;
 }
@@ -191,6 +195,13 @@ export function buildLayerQuestion(goal: string, layer: Subtask[]): NoulQuestion
 	};
 }
 
+function abortError(signal: AbortSignal, fallback?: unknown): Error {
+	if (signal.reason instanceof Error) return signal.reason;
+	if (typeof signal.reason === "string" && signal.reason) return new Error(signal.reason);
+	if (fallback instanceof Error) return fallback;
+	return new Error("Aborted");
+}
+
 function mergeUsage(a?: JevUsage, b?: JevUsage): JevUsage | undefined {
 	if (!a && !b) return undefined;
 	const out: JevUsage = { ...(a ?? {}), ...(b ?? {}) };
@@ -253,7 +264,7 @@ export async function runGate(input: GateInput, opts: RunGateOptions = {}): Prom
 	const uncertain: UncertainPair[] = [];
 	let jevStatus: Verdict["jev"] = { ok: false, error: "no jev function provided" };
 	if (opts.jev) {
-		if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("Aborted");
+		if (opts.signal?.aborted) throw abortError(opts.signal);
 		const questions: Array<[string, NoulQuestion]> = [];
 		const questionPairs = new Map<string, [Subtask, Subtask]>();
 		for (let i = 0; i < subs.length; i++) {
@@ -294,7 +305,7 @@ export async function runGate(input: GateInput, opts: RunGateOptions = {}): Prom
 				}
 			}
 		} catch (error) {
-			if (opts.signal?.aborted) throw opts.signal.reason ?? (error instanceof Error ? error : new Error(String(error)));
+			if (opts.signal?.aborted) throw abortError(opts.signal, error);
 			jevStatus = { ok: false, error: error instanceof Error ? error.message : String(error) };
 		}
 	}
@@ -347,7 +358,7 @@ export async function runGate(input: GateInput, opts: RunGateOptions = {}): Prom
 			}
 		});
 		if (layerQuestions.length > 0) {
-			if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("Aborted");
+			if (opts.signal?.aborted) throw abortError(opts.signal);
 			try {
 				const state = [
 					`Overall goal: ${input.goal}`,
@@ -379,7 +390,7 @@ export async function runGate(input: GateInput, opts: RunGateOptions = {}): Prom
 					}
 				}
 			} catch (error) {
-				if (opts.signal?.aborted) throw opts.signal.reason ?? (error instanceof Error ? error : new Error(String(error)));
+				if (opts.signal?.aborted) throw abortError(opts.signal, error);
 				// 成对判定有效但整层复核失败：fail-closed——n 元安全网没跑过的多人层
 				// 一律降级为单人层，绝不让「复核失败的组」以并行层身份流出。
 				jevStatus = {
