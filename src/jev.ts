@@ -47,13 +47,33 @@ export class JevError extends Error {
 	}
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+function abortReason(signal: AbortSignal): Error {
+	return signal.reason instanceof Error
+		? signal.reason
+		: new JevError("TypeSafe request aborted", undefined, true);
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) return Promise.reject(abortReason(signal));
+	return new Promise((resolve, reject) => {
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(abortReason(signal!));
+		};
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
 
 async function postBatch(
 	apiKey: string,
 	state: string,
 	questions: Record<string, NoulQuestion>,
 	deadline: number,
+	signal?: AbortSignal,
 ): Promise<{ answers: Record<string, number>; usage: JevUsage }> {
 	const body = {
 		state,
@@ -67,13 +87,22 @@ async function postBatch(
 	};
 	let lastError: Error | undefined;
 	for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+		if (signal?.aborted) throw abortReason(signal);
 		const remaining = deadline - Date.now();
 		if (remaining <= 0) {
 			lastError = new JevError("TypeSafe overall deadline exceeded");
 			break;
 		}
-		if (attempt > 0) await sleep(Math.min(1000 * 2 ** (attempt - 1), Math.max(0, deadline - Date.now()))); // 1s, 2s（截到 deadline）
+		if (attempt > 0) await sleep(Math.min(1000 * 2 ** (attempt - 1), remaining), signal); // 1s, 2s（截到 deadline）
+		if (signal?.aborted) throw abortReason(signal);
+		const afterWait = deadline - Date.now();
+		if (afterWait <= 0) {
+			lastError = new JevError("TypeSafe overall deadline exceeded");
+			break;
+		}
 		try {
+			const timeoutSignal = AbortSignal.timeout(Math.min(PER_REQUEST_TIMEOUT_MS, afterWait));
+			const fetchSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 			const res = await fetch(ENDPOINT, {
 				method: "POST",
 				headers: {
@@ -81,9 +110,10 @@ async function postBatch(
 					"Content-Type": "application/json",
 				},
 				body: JSON.stringify(body),
-				signal: AbortSignal.timeout(Math.min(PER_REQUEST_TIMEOUT_MS, Math.max(1, deadline - Date.now()))),
+				signal: fetchSignal,
 			});
 			if (res.status === 429 || res.status === 529) {
+				await res.text().catch(() => "");
 				lastError = new JevError(`TypeSafe ${res.status}`, res.status);
 				continue;
 			}
@@ -112,6 +142,7 @@ async function postBatch(
 			}
 			return { answers, usage: data.usage ?? {} };
 		} catch (error) {
+			if (signal?.aborted) throw abortReason(signal);
 			if (error instanceof JevError && (error.fatal || (error.status && error.status < 500 && error.status !== 429))) {
 				throw error; // 确定性错误 / 客户端错误不重试
 			}
@@ -126,7 +157,9 @@ export async function evaluateNoul(
 	apiKey: string,
 	state: string,
 	questions: Record<string, NoulQuestion>,
+	signal?: AbortSignal,
 ): Promise<JevResult> {
+	if (signal?.aborted) throw abortReason(signal);
 	const entries = Object.entries(questions);
 	const batches: Array<Record<string, NoulQuestion>> = [];
 	for (let i = 0; i < entries.length; i += BATCH_SIZE) {
@@ -134,7 +167,7 @@ export async function evaluateNoul(
 	}
 	const start = Date.now();
 	const deadline = start + OVERALL_DEADLINE_MS;
-	const results = await Promise.all(batches.map((b) => postBatch(apiKey, state, b, deadline)));
+	const results = await Promise.all(batches.map((b) => postBatch(apiKey, state, b, deadline, signal)));
 	const probabilities: Record<string, number> = {};
 	const usage: JevUsage = { input_tokens: 0, output_tokens: 0 };
 	for (const r of results) {

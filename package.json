@@ -4,6 +4,9 @@
 	"description": "Judgment gate for pi: verify proposed subtasks are safe to parallelize (Jev + deterministic scope checks) before dispatching subagents",
 	"type": "module",
 	"license": "MIT",
+	"engines": {
+		"node": ">=20"
+	},
 	"files": ["src", "docs", "README.md", "LICENSE"],
 	"scripts": {
 		"test": "tsx --test test/*.test.ts",

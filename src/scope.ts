@@ -5,44 +5,53 @@
  * 出现 `[` `]` `{` `}` `!` 一律判相交（ ponytail: 完整 glob 语义相交无必要）。
  */
 
-/** 规范化 glob：反斜杠转正、去 `./`、去尾 `/`、小写（macOS 大小写不敏感）。 */
+/** 规范化 glob：反斜杠转正、去前导 `/` 与 `./`、合并斜杠、去尾 `/`、小写（macOS 大小写不敏感）。 */
 export function normalizeGlob(pattern: string): string {
-	let p = pattern.trim().replace(/\\/g, "/");
-	while (p.startsWith("./")) p = p.slice(2);
-	p = p.replace(/\/+/g, "/").replace(/\/$/, "");
+	let p = pattern.trim().replace(/\\/g, "/").replace(/\/+/g, "/");
+	while (p.startsWith("/") || p.startsWith("./")) {
+		p = p.startsWith("/") ? p.slice(1) : p.slice(2);
+	}
+	while (p.includes("/./")) p = p.replace("/./", "/");
+	if (p.endsWith("/.")) p = p.slice(0, -2);
+	p = p.replace(/\/$/, "");
 	return p.toLowerCase();
 }
 
-/** glob 的静态前缀：第一个通配字符之前的部分，截到路径段边界。 */
+/** glob 的静态前缀：无通配返回全串，有通配截到其所在段边界之前。 */
 function staticPrefix(pattern: string): string {
 	const i = pattern.search(/[*?[\]{}!]/);
-	const head = i === -1 ? pattern : pattern.slice(0, i);
+	if (i === -1) return pattern;
+	const head = pattern.slice(0, i);
 	const slash = head.lastIndexOf("/");
 	// 通配落在段中间时，前缀只保留到上一段边界（如 "src/te*.ts" → "src/"）
-	return slash === -1 ? (i === -1 ? head : "") : head.slice(0, slash + 1);
+	return slash === -1 ? "" : head.slice(0, slash + 1);
 }
 
 function hasUnsupportedConstruct(pattern: string): boolean {
 	return /[[\]{}!]/.test(pattern);
 }
 
+function hasParentTraversal(pattern: string): boolean {
+	return /(^|\/)\.\.($|\/)/.test(pattern);
+}
+
 /** 路径段边界上的前缀关系："a/b/" 是 "a/b/c.ts" 的前缀；"a/b" 也是 "a/b/c" 的段前缀。 */
 function isSegmentPrefix(prefix: string, path: string): boolean {
 	if (prefix === "") return true;
-	if (path === prefix || path.startsWith(prefix)) return true;
 	const bare = prefix.endsWith("/") ? prefix.slice(0, -1) : prefix;
 	return path === bare || path.startsWith(bare + "/");
 }
 
 /**
  * 两个 glob 是否可能命中同一文件（保守判定）。
- * 无法精确判定时（含 `[]{}!` 或前缀关系模糊）一律返回 true。
+ * 无法精确判定时（含 `[]{}!`、`..` 或前缀关系模糊）一律返回 true。
  */
 export function globsMayOverlap(a: string, b: string): boolean {
 	const na = normalizeGlob(a);
 	const nb = normalizeGlob(b);
 	if (na === "" || nb === "") return true; // 空 pattern 视作匹配一切，保守
 	if (hasUnsupportedConstruct(na) || hasUnsupportedConstruct(nb)) return true;
+	if (hasParentTraversal(na) || hasParentTraversal(nb)) return true;
 	const pa = staticPrefix(na);
 	const pb = staticPrefix(nb);
 	if (pa === "" || pb === "") return true; // 一方可能匹配任意路径

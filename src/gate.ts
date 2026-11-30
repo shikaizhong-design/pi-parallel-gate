@@ -7,7 +7,7 @@
  */
 
 import { findScopeConflicts, findSideEffectConflicts } from "./scope.ts";
-import type { JevResult, NoulQuestion } from "./jev.ts";
+import type { JevResult, JevUsage, NoulQuestion } from "./jev.ts";
 
 export interface Subtask {
 	id: string;
@@ -66,10 +66,10 @@ export interface Verdict {
 	degenerate_warning?: string;
 	/** 被整层复核降级为串行的层及原因 */
 	demoted_layers?: Array<{ subtasks: string[]; p_safe: number }>;
-	jev: { ok: boolean; latency_ms?: number; batches?: number; usage?: unknown; error?: string; layer_check?: "ok" | "failed" | "skipped" };
+	jev: { ok: boolean; latency_ms?: number; batches?: number; usage?: JevUsage; error?: string; layer_check?: "ok" | "failed" | "skipped" };
 }
 
-export type JevFn = (state: string, questions: Record<string, NoulQuestion>) => Promise<JevResult>;
+export type JevFn = (state: string, questions: Record<string, NoulQuestion>, signal?: AbortSignal) => Promise<JevResult>;
 
 const MAX_SUBTASKS = 12;
 const MIN_SUBTASKS = 2;
@@ -104,6 +104,11 @@ export function validateInput(input: GateInput): string[] {
 			if (!ids.has(dep)) errors.push(`subtask "${s.id}" depends_on unknown id "${dep}"`);
 			if (dep === s.id) errors.push(`subtask "${s.id}" depends on itself`);
 		}
+	}
+	for (const o of input.overrides ?? []) {
+		if (!ids.has(o.a)) errors.push(`override references unknown subtask id "${o.a}"`);
+		if (!ids.has(o.b)) errors.push(`override references unknown subtask id "${o.b}"`);
+		if (o.a === o.b) errors.push(`override cannot reference the same subtask "${o.a}" twice`);
 	}
 	return errors;
 }
@@ -186,9 +191,23 @@ export function buildLayerQuestion(goal: string, layer: Subtask[]): NoulQuestion
 	};
 }
 
+function mergeUsage(a?: JevUsage, b?: JevUsage): JevUsage | undefined {
+	if (!a && !b) return undefined;
+	const out: JevUsage = { ...(a ?? {}), ...(b ?? {}) };
+	for (const key of ["input_tokens", "output_tokens"] as const) {
+		const av = a?.[key];
+		const bv = b?.[key];
+		if (typeof av === "number" || typeof bv === "number") {
+			out[key] = (typeof av === "number" ? av : 0) + (typeof bv === "number" ? bv : 0);
+		}
+	}
+	return out;
+}
+
 export interface RunGateOptions {
 	jev?: JevFn;
 	thresholds?: Partial<Thresholds>;
+	signal?: AbortSignal;
 }
 
 export async function runGate(input: GateInput, opts: RunGateOptions = {}): Promise<Verdict> {
@@ -208,11 +227,19 @@ export async function runGate(input: GateInput, opts: RunGateOptions = {}): Prom
 	const edgeBetween = (a: string, b: string): Edge | undefined =>
 		edges.find((e) => (e.a === a && e.b === b) || (e.a === b && e.b === a));
 
-	// 声明依赖（有向）
+	// 声明依赖（有向）与成环前置检查（Layer 1 之前：避免有环输入浪费 API 或在降级模式下漏报）
 	for (const s of subs) {
 		for (const dep of s.depends_on ?? []) {
 			edges.push({ a: dep, b: s.id, kind: "hard", reason: "declared" });
 		}
+	}
+	const declared = edges.filter((e) => e.reason === "declared").map((e) => ({ a: e.a, b: e.b }));
+	const { layers: orderedLayers, cycle } = kahnLayers(ids, declared);
+	if (cycle.length > 0) {
+		throw new Error(
+			`parallel_gate: dependency cycle detected involving: ${cycle.join(", ")}. ` +
+				`Fix depends_on declarations and call again.`,
+		);
 	}
 	// Layer 0：scope / side_effect 冲突（无向 → 拒绝同层；方向任意，按 id 序）
 	for (const e of findScopeConflicts(subs.map((s) => ({ id: s.id, reads: s.reads ?? [], writes: s.writes ?? [] })))) {
@@ -226,6 +253,7 @@ export async function runGate(input: GateInput, opts: RunGateOptions = {}): Prom
 	const uncertain: UncertainPair[] = [];
 	let jevStatus: Verdict["jev"] = { ok: false, error: "no jev function provided" };
 	if (opts.jev) {
+		if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("Aborted");
 		const questions: Array<[string, NoulQuestion]> = [];
 		const questionPairs = new Map<string, [Subtask, Subtask]>();
 		for (let i = 0; i < subs.length; i++) {
@@ -246,7 +274,7 @@ export async function runGate(input: GateInput, opts: RunGateOptions = {}): Prom
 			.filter(Boolean)
 			.join("\n\n");
 		try {
-			const result = await opts.jev(state, Object.fromEntries(questions));
+			const result = await opts.jev(state, Object.fromEntries(questions), opts.signal);
 			jevStatus = { ok: true, latency_ms: result.latencyMs, batches: result.batches, usage: result.usage };
 			for (const [key, [A, B]] of questionPairs) {
 				const p = result.probabilities[key];
@@ -266,6 +294,7 @@ export async function runGate(input: GateInput, opts: RunGateOptions = {}): Prom
 				}
 			}
 		} catch (error) {
+			if (opts.signal?.aborted) throw opts.signal.reason ?? (error instanceof Error ? error : new Error(String(error)));
 			jevStatus = { ok: false, error: error instanceof Error ? error.message : String(error) };
 		}
 	}
@@ -283,17 +312,7 @@ export async function runGate(input: GateInput, opts: RunGateOptions = {}): Prom
 		};
 	}
 
-	// Layer 2：分层。有向图只含声明依赖（真实先后）；无向冲突边（只表达「不能同层」）
-	// 不进有向图——词序假方向会和合法声明依赖构成假环（例：a←c、b←a、b×c 冲突，
-	// 合法调度 c→a→b 会被词序边 b→c 误判成环）。冲突约束在分层后做层内贪心拆分。
-	const declared = edges.filter((e) => e.reason === "declared").map((e) => ({ a: e.a, b: e.b }));
-	const { layers: orderedLayers, cycle } = kahnLayers(ids, declared);
-	if (cycle.length > 0) {
-		throw new Error(
-			`parallel_gate: dependency cycle detected involving: ${cycle.join(", ")}. ` +
-				`Fix depends_on declarations and call again.`,
-		);
-	}
+	// Layer 2：分层。有向图只含声明依赖（真实先后）；冲突约束在分层后做层内贪心拆分。
 	// 无向冲突对集合（软边 + 非声明硬边）
 	const conflictPairs = new Set(
 		edges
@@ -328,6 +347,7 @@ export async function runGate(input: GateInput, opts: RunGateOptions = {}): Prom
 			}
 		});
 		if (layerQuestions.length > 0) {
+			if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("Aborted");
 			try {
 				const state = [
 					`Overall goal: ${input.goal}`,
@@ -336,7 +356,7 @@ export async function runGate(input: GateInput, opts: RunGateOptions = {}): Prom
 				]
 					.filter(Boolean)
 					.join("\n\n");
-				const result = await opts.jev(state, Object.fromEntries(layerQuestions));
+				const result = await opts.jev(state, Object.fromEntries(layerQuestions), opts.signal);
 				// fail-closed：每个 layer:* 键必须有有限 [0,1] 概率，缺失/越界视为复核失败
 				for (const key of layerIndex.keys()) {
 					const p = result.probabilities[key];
@@ -349,7 +369,7 @@ export async function runGate(input: GateInput, opts: RunGateOptions = {}): Prom
 					layer_check: "ok",
 					latency_ms: (jevStatus.latency_ms ?? 0) + result.latencyMs,
 					batches: (jevStatus.batches ?? 0) + result.batches,
-					usage: result.usage,
+					usage: mergeUsage(jevStatus.usage, result.usage),
 				};
 				for (const [key, p] of Object.entries(result.probabilities)) {
 					const idx = layerIndex.get(key);
@@ -359,6 +379,7 @@ export async function runGate(input: GateInput, opts: RunGateOptions = {}): Prom
 					}
 				}
 			} catch (error) {
+				if (opts.signal?.aborted) throw opts.signal.reason ?? (error instanceof Error ? error : new Error(String(error)));
 				// 成对判定有效但整层复核失败：fail-closed——n 元安全网没跑过的多人层
 				// 一律降级为单人层，绝不让「复核失败的组」以并行层身份流出。
 				jevStatus = {
@@ -370,6 +391,8 @@ export async function runGate(input: GateInput, opts: RunGateOptions = {}): Prom
 					if (layer.length > 1) demotedIdx.add(idx);
 				});
 			}
+		} else {
+			jevStatus = { ...jevStatus, layer_check: "skipped" };
 		}
 	}
 	const layers: string[][] = rawLayers.flatMap((layer, idx) =>

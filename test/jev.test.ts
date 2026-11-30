@@ -105,3 +105,27 @@ test("持续 529 → 重试耗尽后抛错", { timeout: 20_000 }, async () => {
 	handler = () => ({ status: 529 });
 	await assert.rejects(() => evaluateNoul("k", "state", q(1)), /529|deadline/);
 });
+
+test("空题目不发请求，直接返回 0 batches", async () => {
+	const r = await evaluateNoul("k", "state", {});
+	assert.equal(calls.length, 0);
+	assert.equal(r.batches, 0);
+	assert.deepEqual(r.probabilities, {});
+});
+
+test("AbortSignal 预取消与退避期间取消立即中止，不等待不重试", async () => {
+	const pre = new AbortController();
+	pre.abort(new Error("pre-aborted"));
+	await assert.rejects(() => evaluateNoul("k", "state", q(1), pre.signal), /pre-aborted/);
+	assert.equal(calls.length, 0);
+
+	const mid = new AbortController();
+	handler = () => {
+		setTimeout(() => mid.abort(new Error("mid-aborted")), 20);
+		return { status: 429 };
+	};
+	const started = Date.now();
+	await assert.rejects(() => evaluateNoul("k", "state", q(1), mid.signal), /mid-aborted/);
+	assert.equal(calls.length, 1);
+	assert.ok(Date.now() - started < 500);
+});

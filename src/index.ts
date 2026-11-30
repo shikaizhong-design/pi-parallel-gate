@@ -159,18 +159,25 @@ export default function (pi: ExtensionAPI) {
 			const apiKey = process.env.TYPESAFE_API_KEY;
 			const context = await repoContext(ctx.cwd);
 			const jevFn = apiKey
-				? (state: string, questions: Parameters<typeof evaluateNoul>[2]) =>
-						evaluateNoul(apiKey, state, questions)
+				? (state: string, questions: Parameters<typeof evaluateNoul>[2], s?: AbortSignal) =>
+						evaluateNoul(apiKey, state, questions, s ?? signal)
 				: undefined;
 			if (!apiKey) {
 				onUpdate?.({ content: [{ type: "text", text: "TYPESAFE_API_KEY not set — degraded mode" }], details: {} });
 			}
 
-			const verdict = await runGate({ ...input, context }, { jev: jevFn });
-			return {
-				content: [{ type: "text", text: formatSummary(verdict) }],
-				details: verdict as unknown as Record<string, unknown>,
-			};
+			try {
+				const verdict = await runGate({ ...input, context }, { jev: jevFn, signal });
+				return {
+					content: [{ type: "text", text: formatSummary(verdict) }],
+					details: verdict as unknown as Record<string, unknown>,
+				};
+			} catch (error) {
+				if (signal?.aborted) {
+					return { content: [{ type: "text" as const, text: "Cancelled" }], details: {} };
+				}
+				throw error;
+			}
 		},
 	});
 }

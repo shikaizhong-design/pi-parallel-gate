@@ -13,6 +13,11 @@ test("glob normalization & overlap basics", () => {
 	assert.equal(globsMayOverlap("README.md", "src/**"), false);
 	assert.equal(globsMayOverlap("src/**/*.test.ts", "src/utils/**"), true); // 前缀相交，保守
 	assert.equal(globsMayOverlap("!src/**", "docs/**"), true); // 否定 → 保守判相交
+	assert.equal(globsMayOverlap("src/index.ts", "src/routes/**"), false); // 精确文件不与子目录冲突
+	assert.equal(globsMayOverlap("src/a", "src/ab/**"), false); // 段边界隔离，不把 a 误判为 ab 前缀
+	assert.equal(globsMayOverlap("src/routes/auth.ts", "src/routes/**"), true);
+	assert.equal(globsMayOverlap("/src/a.ts", "src/a.ts"), true);
+	assert.equal(globsMayOverlap("src/../README.md", "README.md"), true); // .. 保守判相交
 });
 
 test("findScopeConflicts: 写-写/写-读出边，读-读不出", () => {
@@ -278,4 +283,55 @@ test("runGate: 同层冲突对拆到不同子层，不冲突的保持同层", as
 	const v = await runGate(input, { jev: mockJev({ "layer:0": 0.95 }) });
 	assert.deepEqual(v.layers, [["a", "c"], ["b"]]);
 	assert.equal(v.topology, "pipeline");
+});
+
+test("validateInput: overrides 引用未知或自身 id → 拒绝", () => {
+	const input: GateInput = {
+		...threeWay,
+		overrides: [
+			{ a: "a", b: "missing", allow_parallel: true },
+			{ a: "b", b: "b", allow_parallel: false },
+		],
+	};
+	const errors = validateInput(input);
+	assert.ok(errors.some((e) => e.includes('unknown subtask id "missing"')));
+	assert.ok(errors.some((e) => e.includes('same subtask "b"')));
+});
+
+test("runGate: 声明依赖成环时在 Layer 1 之前报错，降级模式也拦截", async () => {
+	const input: GateInput = {
+		goal: "g",
+		subtasks: [
+			{ id: "a", title: "t", detail: "d", ...baseSub, depends_on: ["b"] },
+			{ id: "b", title: "t", detail: "d", ...baseSub, depends_on: ["a"] },
+		],
+	};
+	let jevCalls = 0;
+	const jev: JevFn = async (_s, q) => {
+		jevCalls += 1;
+		return { probabilities: Object.fromEntries(Object.keys(q).map((k) => [k, 0.9])), usage: {}, latencyMs: 1, batches: 1 };
+	};
+	await assert.rejects(() => runGate(input, { jev }), /cycle/);
+	assert.equal(jevCalls, 0);
+	await assert.rejects(() => runGate(input), /cycle/);
+});
+
+test("runGate: 累加 Layer 1 与 Layer 3 的 usage", async () => {
+	const jev: JevFn = async (_s, questions) => {
+		const isLayer = Object.keys(questions).some((k) => k.startsWith("layer:"));
+		return {
+			probabilities: Object.fromEntries(Object.keys(questions).map((k) => [k, 0.95])),
+			usage: isLayer ? { input_tokens: 40, output_tokens: 5 } : { input_tokens: 100, output_tokens: 12 },
+			latencyMs: 1,
+			batches: 1,
+		};
+	};
+	const v = await runGate(threeWay, { jev });
+	assert.deepEqual(v.jev.usage, { input_tokens: 140, output_tokens: 17 });
+});
+
+test("runGate: 外部 AbortSignal 取消时抛错，不伪装成降级 verdict", async () => {
+	const ac = new AbortController();
+	ac.abort(new Error("user cancelled"));
+	await assert.rejects(() => runGate(threeWay, { jev: mockJev({}), signal: ac.signal }), /user cancelled/);
 });
